@@ -13,3 +13,6 @@
 .env
 /raw/
 /private/
+
+# Python
+__pycache__/
