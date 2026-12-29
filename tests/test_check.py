@@ -74,14 +74,19 @@ class Markdown(unittest.TestCase):
 
     def test_code_is_ignored(self):
         for text in ("```\n[x][nope]\n```\n", "`[y][nope]`\n", "``a ` [y][nope]``\n",
-                     "````\n```\n[x][nope]\n````\n", "~~~\n```\n[x][nope]\n~~~\n"):
+                     "````\n```\n[x][nope]\n````\n", "~~~\n```\n[x][nope]\n~~~\n",
+                     "```\n> ```\n[x][nope]\n```\n", "> ```\n> > ```\n> [x][nope]\n> ```\n"):
             with self.subTest(text=text):
                 self.assertEqual(self.run_on(text), [])
 
     def test_text_after_code_is_checked(self):
-        for code in ("```inline``` text", "````\n```\n````", "~~~\n```\n~~~", "```py\n```", "1. ```sh\n   a\n   ```", "- ~~~\n  a\n  ~~~", "> ```\n> a\n> ```"):
+        for code in ("```inline``` text", "````\n```\n````", "~~~\n```\n~~~", "```py\n```", "1. ```sh\n   a\n   ```", "- ~~~\n  a\n  ~~~", "> ```\n> a\n> ```",
+                     "> ```\n> a\n", "> > ```\n> > a\n> b", "- > ```\n  > a\n  > ```"):
             with self.subTest(code=code):
                 self.assert_one(f"{code}\n[x][nope]\n", "no definition")
+
+    def test_quote_at_the_end_closes_its_code_block(self):
+        self.assertEqual(self.run_on("> ```\n> a\n"), [])
 
     def test_unclosed_code_block(self):
         self.assert_one("text\n```\n[x][nope]\n", "a.md:2: this code block is never closed")
@@ -230,7 +235,8 @@ class Repo(unittest.TestCase):
 
     def test_blocked_names_in_any_case(self):
         shutil.copy(Path(check.__file__).parent.parent / ".gitignore", self.root)
-        names = ["APP.LOG", "app.log.1", "logs/x.log.gz", "trace.pcap1", "clip.db-wal", ".env.local"]
+        names = ["APP.LOG", "app.log.1", "logs/x.log.gz", "trace.pcap1", "clip.db-wal", ".env.local",
+                 "app.log-20270105", "syslog.1", "syslog-20270105", "clip.db.bak", "clip.db3", "clip.sqlite.bak", "cap.har.gz", "x.cap.gz"]
         for name in names:
             self.write(name, "x")
         self.commit("add")
@@ -250,7 +256,8 @@ class Repo(unittest.TestCase):
         self.assertIn("d/x.pcap: .gitignore blocks", self.history())
 
     def test_computer_name_in_author_email(self):
-        for number, email in enumerate(("u@laptop", "u@laptop.local", "u@laptop.(none)", "u@laptop.tail1.ts.net")):
+        for number, email in enumerate(("u@laptop", "u@laptop.local", "u@laptop.(none)", "u@laptop.tail1.ts.net",
+                                        "u@laptop.fritz.box", "u@laptop.localnet")):
             with self.subTest(email=email):
                 self.write("n.md", str(number))
                 base = self.git("rev-parse", "HEAD")
@@ -258,6 +265,40 @@ class Repo(unittest.TestCase):
                 problems = check.check_history(self.root, base)[2]
                 self.assertTrue(problems)
                 self.assertIn("git config user.email", problems[0])
+
+    def test_handle_in_git_name(self):
+        self.write("n.md", "x")
+        self.git("add", "n.md")
+        self.git("-c", "user.name=Max @handle", "commit", "-q", "-m", "thanks @someone and <t@example.com>")
+        self.assertIn("@handle", self.git("log", "-1", "--format=%an"))
+        self.assertEqual(self.history(), "")
+
+    def test_computer_name_in_sign_off(self):
+        self.write("n.md", "x")
+        self.commit("add\n\nSigned-off-by: t <t@laptop.local>")
+        self.assertIn("message:3: an email address contains a computer name", self.history())
+
+    def test_gitignore_in_a_subfolder(self):
+        self.write("sub/.gitignore", "!*.pcap\n")
+        self.write("sub/t.pcap", "x")
+        self.commit("add")
+        for text in (self.files(), self.history()):
+            self.assertIn("sub/t.pcap: .gitignore blocks", text)
+            self.assertIn("sub/.gitignore: only the main .gitignore counts", text)
+        self.git("rm", "-q", "-r", "sub")
+        self.commit("remove")
+        self.assertEqual(self.files(), "")
+        self.assertIn("sub/t.pcap: .gitignore blocks", self.history())
+
+    def test_files_with_pictures_are_listed(self):
+        self.write("a.svg", "<svg/>")
+        self.write("b.md", "![x](data:image" + "/png;base64,AAAA)")
+        self.write("c.md", "no picture")
+        self.commit("add")
+        self.git("rm", "-q", "b.md")
+        self.commit("remove")
+        self.assertEqual(check.check_files(self.root)[2], {"a.svg"})
+        self.assertEqual(check.check_history(self.root, self.base)[1], {"a.svg", "b.md"})
 
     def test_staged_version(self):
         self.write("n.md", "192.168.1.9\n")
@@ -309,7 +350,7 @@ class Repo(unittest.TestCase):
         out.seek(0)
         text = out.read()
         self.assertIn("<hidden>.md:1: possible IPv4", text)
-        self.assertIn("look at these images yourself: logo.png", text)
+        self.assertIn("look at these files yourself: logo.png", text)
         self.assertNotIn("192.168", text)
         self.assertNotIn("10.0.0.5", text)
 

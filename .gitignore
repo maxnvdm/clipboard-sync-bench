@@ -1,14 +1,21 @@
 # Raw data that can hold tokens, addresses or device names
 *.pcap*
 *.cap
+*.cap.*
+*.cap[0-9]*
 *.har
+*.har.*
 *.log
 *.log.*
+*.log-*
+syslog
+syslog.*
+syslog-*
 *.db
-*.sqlite
-*.sqlite3
+*.db.*
 *.db-*
-*.sqlite*-*
+*.db[0-9]*
+*.sqlite*
 *.keylog
 *.pem
 *.key
