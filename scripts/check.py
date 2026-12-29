@@ -29,11 +29,12 @@ RUN_FILES = {"environment.md", "measurements.csv", "notes.md"}
 RUN_NAME = re.compile(r"\d{4}-\d{2}-\d{2}-[a-z0-9]+(-[a-z0-9]+)+")
 
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+EMBEDDED_IMAGE = re.compile(rb"data:image/[\w.+-]+[;,]")
 FAKE_ADDRESSES = "tests/test_check.py"
 
-# An opening fence can follow list and quote markers. A closing one can follow only quotes.
-FENCE_OPEN = re.compile(r"(?:\s|>|[-*+]\s|\d+[.)]\s)*(`{3,}(?=[^`]*$)|~{3,}).*")
-FENCE_CLOSE = re.compile(r"[\s>]*(`{3,}|~{3,})\s*")
+# An opening fence can follow list and quote markers.
+FENCE_OPEN = re.compile(r"((?:\s|>|[-*+]\s|\d+[.)]\s)*)(`{3,}(?=[^`]*$)|~{3,}).*")
+FENCE_CLOSE = re.compile(r"\s*(`{3,}|~{3,})\s*")
 CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 DEFINITION = re.compile(r" {0,3}\[(?!\^)([^\[\]]+)\]:\s*(\S+)")
 FULL_REFERENCE = re.compile(r"\]\[(?!\^)([^\[\]]+)\]")
@@ -50,7 +51,12 @@ IPV6 = re.compile(r"[0-9a-fA-F]*:[0-9a-fA-F]*:[0-9a-fA-F:]*")
 MAC = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}(?![0-9a-fA-F])")
 TAILNET = re.compile(r"[\w.-]+\.ts\.net\b", re.IGNORECASE)
 # Git can build an email address from the computer's own name.
-LOCAL_EMAIL = re.compile(r"@([^.]*|.*\.(local|localdomain|lan|home|internal|arpa|ts\.net|\(none\)))$", re.IGNORECASE)
+LOCAL_EMAIL = re.compile(
+    r"@([^.]*|.*\.(local|localdomain|localnet|lan|home|internal|intranet|private|corp|router|gateway"
+    r"|arpa|fritz\.box|speedport\.ip|ts\.net|\(none\)))$",
+    re.IGNORECASE,
+)
+EMAIL_IN_TEXT = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
 
 
 def networks(*names):
@@ -198,14 +204,19 @@ def check_private(name, text):
 
 def prose_lines(text):
     """Yield (line number, line) outside fenced code. An unclosed fence yields its line and None."""
-    fence, opened = None, 0
+    fence, quotes, opened = None, 0, 0
     for number, line in enumerate(text.splitlines(), 1):
         if fence:
-            closing = FENCE_CLOSE.fullmatch(line)
-            if closing and closing[1].startswith(fence):
-                fence = None
-        elif FENCE_OPEN.fullmatch(line):
-            fence, opened = FENCE_OPEN.fullmatch(line)[1], number
+            inside = re.match(r"(?:\s*>){%d}" % quotes, line)
+            if inside:
+                closing = FENCE_CLOSE.fullmatch(line[inside.end():])
+                if closing and closing[1].startswith(fence):
+                    fence = None
+                continue
+            fence = None  # The quote ended, which also ends a code block inside it.
+        opening = FENCE_OPEN.fullmatch(line)
+        if opening:
+            fence, quotes, opened = opening[2], opening[1].count(">"), number
         else:
             yield number, line
     if fence:
@@ -395,13 +406,17 @@ def blocked(root, names):
 
     An empty repo is used because Git refuses to judge an old path whose folder has changed.
     """
-    rules = root / ".gitignore"
-    if not names or not rules.is_file():
+    if not names:
         return set()
+    present = git_names(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
+    rules = [n for n in present if n.split("/")[-1] == ".gitignore" and (root / n).is_file()]
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     with tempfile.TemporaryDirectory() as empty:
         git(empty, "init", "-q", env=env)
-        (Path(empty) / ".gitignore").write_bytes(rules.read_bytes())
+        for name in rules:
+            copy = Path(empty) / name
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes((root / name).read_bytes())
         result = subprocess.run(
             ["git", "-C", empty, "-c", "core.ignoreCase=true", "-c", "core.excludesFile=",
              "check-ignore", "--no-index", "--stdin", "-z"],
@@ -418,14 +433,24 @@ def read_blob(root, spec):
     return None if result.returncode else result.stdout
 
 
+def has_image(name, data):
+    """True for a file with a picture in it, which only a person can check."""
+    return Path(name).suffix.lower() in IMAGES | {".svg"} or bool(EMBEDDED_IMAGE.search(data))
+
+
 def check_files(root):
+    """Return (files, problems, files with images)."""
     tracked = git_names(root, "ls-files", "-z", "-c")
     names = sorted({*tracked, *git_names(root, "ls-files", "-z", "-o", "--exclude-standard")})
     problems = [f"{name}: {BLOCKED}" for name in sorted(blocked(root, names))]
     files = [name for name in names if (root / name).is_file()]
     problems += check_run_folders(files)
+    images = set()
     for name in files:
-        text, found = check_contents(name, (root / name).read_bytes())
+        data = (root / name).read_bytes()
+        if has_image(name, data):
+            images.add(name)
+        text, found = check_contents(name, data)
         problems += found
         if text is not None and name.lower().endswith(".md"):
             problems += check_markdown(root, name, text)
@@ -436,13 +461,15 @@ def check_files(root):
         data = read_blob(root, f":{name}")
         if data is not None:
             problems += [f"staged version of {p}" for p in check_contents(name, data)[1]]
-    return files, problems
+            if has_image(name, data):
+                images.add(name)
+    return files, problems, images
 
 
-def check_people(details):
+def check_people(names, emails):
     """Check the names and email addresses that Git publishes with a commit."""
-    problems = check_private("author", details)
-    if not problems and any(LOCAL_EMAIL.search(line.strip()) for line in details.splitlines()):
+    problems = check_private("author", "\n".join([*names, *emails]))
+    if not problems and any(LOCAL_EMAIL.search(email) for email in emails):
         problems = ["author: the email address contains a computer name."]
     return [
         f"{p} Set a public or noreply address with 'git config user.email', then redo the commit."
@@ -450,8 +477,20 @@ def check_people(details):
     ]
 
 
+def check_message(text):
+    """Check a commit message, including emails in lines such as Signed-off-by."""
+    problems = check_private("message", text)
+    for number, line in enumerate(text.splitlines(), 1):
+        if not find_private(line, False) and any(LOCAL_EMAIL.search(e) for e in EMAIL_IN_TEXT.findall(line)):
+            problems.append(f"message:{number}: an email address contains a computer name. Reword the commit message.")
+    return problems
+
+
 def check_history(root, since):
-    """Look for private data in every commit after `since`: deleting it later does not unpublish it."""
+    """Look for private data in every commit after `since`: deleting it later does not unpublish it.
+
+    Return (commits, files with images, problems).
+    """
     commits = git(root, "rev-list", "--reverse", f"{since}..HEAD", "--").decode().split()
     changed = {
         # -c lists only what a merge itself changed, not everything it brought in.
@@ -460,21 +499,24 @@ def check_history(root, since):
     }
     seen = sorted({name for names in changed.values() for name in names})
     ignored = blocked(root, seen)
-    problems = []
+    problems, images = [], set()
     for commit, names in changed.items():
         where = f"commit {commit[:9]}: "
         message = git(root, "log", "-1", "--format=%B", commit).decode("utf-8", "replace")
-        people = git(root, "log", "-1", "--no-mailmap", "--format=%an%n%ae%n%cn%n%ce", commit)
-        problems += [where + p for p in check_private("message", message)]
-        problems += [where + p for p in check_people(people.decode("utf-8", "replace"))]
+        people = git(root, "log", "-1", "--no-mailmap", "--format=%an%x00%cn%x00%ae%x00%ce", commit)
+        people = people.decode("utf-8", "replace").strip("\n").split("\0")
+        problems += [where + p for p in check_message(message)]
+        problems += [where + p for p in check_people(people[:2], people[2:])]
         for name in names:
             data = read_blob(root, f"{commit}:{name}")
             if data is None:
                 continue  # Deleted in this commit.
             if name in ignored:
                 problems.append(f"{where}{name}: {BLOCKED}")
+            if has_image(name, data):
+                images.add(name)
             problems += [where + p for p in check_contents(name, data)[1]]
-    return commits, seen, problems
+    return commits, images, problems
 
 
 def main():
@@ -484,17 +526,17 @@ def main():
     root = Path(__file__).resolve().parent.parent
     sys.stdout.reconfigure(errors="backslashreplace")
 
-    files, problems = check_files(root)
+    files, problems, images = check_files(root)
     summary = f"Checked {len(files)} files"
     if since:
         try:
-            commits, seen, found = check_history(root, since)
+            commits, old_images, found = check_history(root, since)
         except subprocess.CalledProcessError as error:
             print(error.stderr.decode("utf-8", "replace").strip())
             print(f"Could not read the commits since '{since}'. Run 'git fetch origin' and try again.")
             return 2
         problems += found
-        files = sorted({*files, *seen})
+        images |= old_images
         summary += f" and {len(commits)} commit(s)"
         if found:
             problems.append(
@@ -503,9 +545,8 @@ def main():
             )
     for problem in problems:
         print(redact(problem))
-    images = [name for name in files if Path(name).suffix.lower() in IMAGES]
     if images:
-        print(redact(f"Not checked, so look at these images yourself: {', '.join(images)}"))
+        print(redact(f"Pictures are not checked, so look at these files yourself: {', '.join(sorted(images))}"))
     print(f"{summary}: {'problems found' if problems else 'no problems'}.")
     return 1 if problems else 0
 
