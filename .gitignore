@@ -10,6 +10,7 @@
 *.log-*
 syslog
 syslog.*
+syslog-*
 *.db
 *.db.*
 *.db-*

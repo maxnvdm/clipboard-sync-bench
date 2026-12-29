@@ -219,7 +219,7 @@ def prose_lines(text):
             fence, quotes, opened = opening[2], opening[1].count(">"), number
         else:
             yield number, line
-    if fence:
+    if fence and not quotes:  # The end of the file also ends a quote.
         yield opened, None
 
 
@@ -396,27 +396,25 @@ def read(name, data):
 def check_contents(name, data):
     """The checks that apply to old commits as well as current files."""
     text, problems = read(name, data)
+    if name.endswith("/.gitignore"):
+        problems.append(f"{name}: only the main .gitignore counts here. Move these rules there and delete this file.")
     if name == FAKE_ADDRESSES:
         return text, problems
     return text, problems + check_private(name, text or "")
 
 
 def blocked(root, names):
-    """Return the names .gitignore blocks, in any letter case.
+    """Return the names the main .gitignore blocks, in any letter case.
 
     An empty repo is used because Git refuses to judge an old path whose folder has changed.
     """
-    if not names:
+    rules = root / ".gitignore"
+    if not names or not rules.is_file():
         return set()
-    present = git_names(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
-    rules = [n for n in present if n.split("/")[-1] == ".gitignore" and (root / n).is_file()]
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     with tempfile.TemporaryDirectory() as empty:
         git(empty, "init", "-q", env=env)
-        for name in rules:
-            copy = Path(empty) / name
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            copy.write_bytes((root / name).read_bytes())
+        (Path(empty) / ".gitignore").write_bytes(rules.read_bytes())
         result = subprocess.run(
             ["git", "-C", empty, "-c", "core.ignoreCase=true", "-c", "core.excludesFile=",
              "check-ignore", "--no-index", "--stdin", "-z"],

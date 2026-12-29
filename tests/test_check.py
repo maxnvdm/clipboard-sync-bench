@@ -85,6 +85,9 @@ class Markdown(unittest.TestCase):
             with self.subTest(code=code):
                 self.assert_one(f"{code}\n[x][nope]\n", "no definition")
 
+    def test_quote_at_the_end_closes_its_code_block(self):
+        self.assertEqual(self.run_on("> ```\n> a\n"), [])
+
     def test_unclosed_code_block(self):
         self.assert_one("text\n```\n[x][nope]\n", "a.md:2: this code block is never closed")
 
@@ -233,7 +236,7 @@ class Repo(unittest.TestCase):
     def test_blocked_names_in_any_case(self):
         shutil.copy(Path(check.__file__).parent.parent / ".gitignore", self.root)
         names = ["APP.LOG", "app.log.1", "logs/x.log.gz", "trace.pcap1", "clip.db-wal", ".env.local",
-                 "app.log-20270105", "syslog.1", "clip.db.bak", "clip.db3", "clip.sqlite.bak", "cap.har.gz", "x.cap.gz"]
+                 "app.log-20270105", "syslog.1", "syslog-20270105", "clip.db.bak", "clip.db3", "clip.sqlite.bak", "cap.har.gz", "x.cap.gz"]
         for name in names:
             self.write(name, "x")
         self.commit("add")
@@ -276,13 +279,16 @@ class Repo(unittest.TestCase):
         self.assertIn("message:3: an email address contains a computer name", self.history())
 
     def test_gitignore_in_a_subfolder(self):
-        self.write("results/.gitignore", "*.secret\n")
-        self.write("results/a.secret", "x")
-        self.write("b.secret", "x")
+        self.write("sub/.gitignore", "!*.pcap\n")
+        self.write("sub/t.pcap", "x")
         self.commit("add")
         for text in (self.files(), self.history()):
-            self.assertIn("results/a.secret: .gitignore blocks", text)
-            self.assertNotIn("b.secret: .gitignore", text.replace("results/a.secret", ""))
+            self.assertIn("sub/t.pcap: .gitignore blocks", text)
+            self.assertIn("sub/.gitignore: only the main .gitignore counts", text)
+        self.git("rm", "-q", "-r", "sub")
+        self.commit("remove")
+        self.assertEqual(self.files(), "")
+        self.assertIn("sub/t.pcap: .gitignore blocks", self.history())
 
     def test_files_with_pictures_are_listed(self):
         self.write("a.svg", "<svg/>")
