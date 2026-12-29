@@ -20,6 +20,6 @@ Each run has its own folder, `<YYYY-MM-DD>-<tool>-<label>`, copied from [`_templ
 | `value` | The raw number, without a unit |
 | `unit` | `MiB`, `ms`, `s`, `bytes`, `percent` or `count` |
 | `metric` | How it was counted, such as `pss` or `private_working_set` |
-| `notes` | Anything unusual |
+| `notes` | Anything unusual. For speed tests, say whether the run was direct or relayed |
 
 Record every run, including outliers. Do not replace raw values with an average.

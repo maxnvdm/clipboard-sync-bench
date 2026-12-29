@@ -28,10 +28,11 @@ About 30 minutes per tool. A failed must-have stops the full test, but the resul
 
 1. Install it on each platform.
 2. Send a copy from Android with the app in the background, after the screen has been off.
-3. Sync text and an image in every direction.
-4. Sync with the phone on mobile data.
-5. Record permissions and ADB steps, then check they survive a reboot.
-6. List every network destination.
+3. Copy on Android from several apps, including the phone maker's own.
+4. Sync text and an image in every direction.
+5. Sync with the phone on mobile data.
+6. Record permissions and ADB steps, then check they survive a reboot.
+7. List every network destination.
 
 ## Benchmarks
 
@@ -42,8 +43,9 @@ Run one tool at a time with pinned versions. Repeat each scripted test at least 
 | Memory | Start, idle, after 100 and 1,000 text items, after images, then 8 hours idle |
 | Window state | Memory with the window never opened, open, and closed again |
 | CPU | CPU time while idle and during bursts |
-| Speed | Round trip from device A to B and back, on one clock, for small text, large text and a screenshot |
+| Speed | Round trip from device A to B and back, timed on A's clock, for small text, large text and a screenshot. B replies with a new unique value of the same type and size, because tools can suppress echoes; subtract the script's own delay. Record whether each run was direct or relayed |
 | Reliability | 500 items: lost, duplicated, out of order. Recovery after sleep, reboot and network change |
+| Synced history | Copy several text items and an image while another device is offline, reconnect after 5 minutes and after 1 hour, and count what reaches its history |
 | Battery | Android use over a fixed period, against the baseline |
 | Disk | Growth after the standard data set |
 | Privacy | Copy a fake secret, then search logs, databases and server storage |
@@ -69,6 +71,8 @@ Run this separately, because capture can change CPU and timing. Capture first la
 - **Windows:** Wireshark plus a per-process connection log.
 - **Android:** PCAPdroid, which needs no root. It uses the only VPN slot, so it cannot run alongside another VPN app.
 - **VPNs:** capture on the tunnel interface. The physical interface shows only encrypted tunnel traffic.
+- **Tailscale:** capture on `tailscale0`. On a direct connection the physical interface shows only WireGuard traffic, but Tailscale can also relay through DERP. Save `tailscale status` with each run and note whether it was direct or relayed.
+- **Decryption:** try a local proxy where the app allows it. Where pinning blocks it, read the source.
 
 Compare total bytes across all links as well as bytes per device, so server and P2P tools are treated fairly.
 
