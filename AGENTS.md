@@ -3,6 +3,7 @@
 ## Commands
 
 - Check docs and results: `python3 scripts/check.py`
+- Check every commit too, before pushing: `python3 scripts/check.py --since origin/main`
 - Test the checker, after changing it: `python3 -m unittest discover -s tests`
 
 Run the check before every commit and fix what it reports. It cannot tell whether a claim is true.

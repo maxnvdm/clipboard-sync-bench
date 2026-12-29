@@ -4,7 +4,7 @@
 
 <!-- Sources opened, commands run and their results. For results: how and when they were measured. -->
 
-- [ ] `python3 scripts/check.py` passes
+- [ ] `python3 scripts/check.py --since origin/main` passes
 - [ ] I read the whole diff, and it has no real clipboard content, addresses, tokens or device names
 - [ ] Every measurement comes from a real run, or this has no measurements
 

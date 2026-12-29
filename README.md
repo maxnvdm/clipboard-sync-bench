@@ -24,7 +24,7 @@ An experiment comparing clipboard sync tools across Linux, Windows and Android. 
 2. Copy `results/_template/` to `results/<date>-<tool>-<your-label>/`.
 3. Fill in `environment.md`, then run the gate in `METHOD.md`.
 4. If the tool passes, run the benchmarks and record them in `measurements.csv`.
-5. Run `python3 scripts/check.py`. It needs only Python and Git, and catches format errors and some private data, but not all.
+5. Commit on a branch, then run `python3 scripts/check.py --since origin/main` **before you push**. It needs only Python and Git, and catches format errors and some private data, but not all.
 6. Open a pull request with your results. Failed gates and odd results are welcome.
 
 You don't need all three platforms. Record what you tested and mark the rest `not tested`.
