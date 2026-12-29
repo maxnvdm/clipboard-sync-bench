@@ -13,9 +13,11 @@ import argparse
 import csv
 import io
 import ipaddress
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -29,21 +31,26 @@ RUN_NAME = re.compile(r"\d{4}-\d{2}-\d{2}-[a-z0-9]+(-[a-z0-9]+)+")
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 FAKE_ADDRESSES = "tests/test_check.py"
 
-FENCE = re.compile(r"\s*(`{3,}(?=[^`]*$)|~{3,})(.*)")
+# An opening fence can follow list and quote markers. A closing one can follow only quotes.
+FENCE_OPEN = re.compile(r"(?:\s|>|[-*+]\s|\d+[.)]\s)*(`{3,}(?=[^`]*$)|~{3,}).*")
+FENCE_CLOSE = re.compile(r"[\s>]*(`{3,}|~{3,})\s*")
 CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 DEFINITION = re.compile(r" {0,3}\[(?!\^)([^\[\]]+)\]:\s*(\S+)")
 FULL_REFERENCE = re.compile(r"\]\[(?!\^)([^\[\]]+)\]")
 BRACKETS = re.compile(r"\[([^\[\]]+)\]")
 INLINE = re.compile(r"\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+[\"'(][^)]*)?\)")
-GITHUB_FILE = re.compile(r"https://github\.com/[^/]+/[^/]+/(?:blob|tree)/([^/]+)")
+GITHUB_FILE = re.compile(r"https://github\.com/[^/]+/[^/]+/(?:blob|tree)/([^/?#]+)")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
-# A leading "v" marks a version number, not an address. tcpdump writes address.port,
-# so a fifth number does not make it a version.
-IPV4 = re.compile(r"(?<![\d.vV])\d{1,3}(?:\.\d{1,3}){3}(?!\d)")
+# These flag anything that might be private, so expect an occasional false alarm. The
+# lookahead finds overlapping matches.
+IPV4 = re.compile(r"(?<!\d)(?=(\d{1,3}(?:\.\d{1,3}){3})(?!\d))")
+VERSION = re.compile(r"(?<![A-Za-z0-9])[vV]$")
 IPV6 = re.compile(r"[0-9a-fA-F]*:[0-9a-fA-F]*:[0-9a-fA-F:]*")
 MAC = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}(?![0-9a-fA-F])")
 TAILNET = re.compile(r"[\w.-]+\.ts\.net\b", re.IGNORECASE)
+# Git can build an email address from the computer's own name.
+LOCAL_EMAIL = re.compile(r"@([^.]*|.*\.(local|localdomain|lan|home|internal|arpa|ts\.net|\(none\)))$", re.IGNORECASE)
 
 
 def networks(*names):
@@ -58,6 +65,7 @@ SHARED_RANGES = networks(
 )
 # These multicast addresses contain part of a device's own address.
 SOLICITED_NODE = networks("ff02::1:ff00:0/104")
+PRIVATE_IPV6 = networks("fc00::/7", "fe80::/10") + SOLICITED_NODE
 
 
 def within(address, ranges):
@@ -77,20 +85,37 @@ def git_names(root, *args, **kwargs):
 # --- Private data ---
 
 
-def parse_ipv6(line, match):
-    """Return the address in a run of hex digits and colons, or None."""
+def read_ipv6(text):
+    try:
+        return ipaddress.IPv6Address(text)
+    except ValueError:
+        return None
+
+
+def is_private_ipv6(line, match, strict):
+    """Judge a run of hex digits and colons, which can include a label, a time or a port."""
     token = match.group()
     if match.start() and line[match.start() - 1].isalnum() and token[0] != ":":
-        token = token.split(":", 1)[1]  # The end of a label, such as the "de" in "node:".
+        token = token.split(":", 1)[1]  # The end of a word, such as the "de" in "node:".
     if line[match.end():match.end() + 1].isalnum():
         token = token.rsplit(":", 1)[0]
+    whole = read_ipv6(token) or read_ipv6(token[:-1]) or read_ipv6(token[1:])
+    if whole is not None:
+        rest = line[match.end():]
+        if names_a_device(whole, rest, strict):
+            return True
+        if is_harmless(whole, rest):
+            return False
+    # Otherwise look for an address inside it.
     groups = token.split(":")
-    for text in (token, token[:-1], token[1:], token[1:-1], ":".join(groups[:8]), ":".join(groups[-8:])):
-        try:
-            return ipaddress.IPv6Address(text)
-        except ValueError:
-            continue
-    return None
+    for start in range(len(groups)):
+        for end in range(start + 3, min(start + 9, len(groups)) + 1):
+            part = read_ipv6(":".join(groups[start:end]))
+            if part is None:
+                continue
+            if within(part, PRIVATE_IPV6) or (strict and whole is None and names_a_device(part, "", True)):
+                return True
+    return False
 
 
 def is_shared_range(address, rest):
@@ -107,34 +132,46 @@ def is_shared_range(address, rest):
     return network in SHARED_RANGES + SOLICITED_NODE
 
 
+def is_harmless(address, rest):
+    """True for addresses that are the same for everyone."""
+    return (
+        address.is_loopback
+        or address.is_unspecified
+        or within(address, EXAMPLES)
+        or str(address) == "255.255.255.255"
+        or (address.is_multicast and not within(address, SOLICITED_NODE))
+        or is_shared_range(address, rest)
+    )
+
+
 def names_a_device(address, rest, strict):
-    if address.is_loopback or address.is_unspecified or within(address, EXAMPLES):
-        return False
-    if str(address) == "255.255.255.255":
-        return False
-    if address.is_multicast and not within(address, SOLICITED_NODE):
-        return False
-    if is_shared_range(address, rest):
+    if is_harmless(address, rest):
         return False
     return strict or address.is_private or address.is_multicast or within(address, CGNAT)
 
 
 def find_private(line, strict):
-    """Return (start, end, kind) for each address or device name in a line."""
+    """Return (start, end, kind) for each address or device name in a line, without overlaps."""
     found = [(*m.span(), "MAC address") for m in MAC.finditer(line)]
     found += [(*m.span(), "Tailscale name") for m in TAILNET.finditer(line)]
     for match in IPV4.finditer(line):
+        start, end = match.span(1)
+        if VERSION.search(line[:start]):
+            continue
         try:
-            address = ipaddress.IPv4Address(match.group())
+            address = ipaddress.IPv4Address(match[1])
         except ValueError:
             continue
-        if names_a_device(address, line[match.end():], strict):
-            found.append((*match.span(), "IPv4 address"))
-    for match in IPV6.finditer(line):
-        address = parse_ipv6(line, match)
-        if address is not None and names_a_device(address, line[match.end():], strict):
-            found.append((*match.span(), "IPv6 address"))
-    return sorted(found)
+        if names_a_device(address, line[end:], strict):
+            found.append((start, end, "IPv4 address"))
+    found += [(*m.span(), "IPv6 address") for m in IPV6.finditer(line) if is_private_ipv6(line, m, strict)]
+    merged = []
+    for start, end, kind in sorted(found):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]), merged[-1][2])
+        else:
+            merged.append((start, end, kind))
+    return merged
 
 
 def redact(text):
@@ -163,12 +200,12 @@ def prose_lines(text):
     """Yield (line number, line) outside fenced code. An unclosed fence yields its line and None."""
     fence, opened = None, 0
     for number, line in enumerate(text.splitlines(), 1):
-        match = FENCE.fullmatch(line)
         if fence:
-            if match and match[1].startswith(fence) and not match[2].strip():
+            closing = FENCE_CLOSE.fullmatch(line)
+            if closing and closing[1].startswith(fence):
                 fence = None
-        elif match:
-            fence, opened = match[1], number
+        elif FENCE_OPEN.fullmatch(line):
+            fence, opened = FENCE_OPEN.fullmatch(line)[1], number
         else:
             yield number, line
     if fence:
@@ -353,12 +390,39 @@ def check_contents(name, data):
     return text, problems + check_private(name, text or "")
 
 
+def blocked(root, names):
+    """Return the names .gitignore blocks, in any letter case.
+
+    An empty repo is used because Git refuses to judge an old path whose folder has changed.
+    """
+    rules = root / ".gitignore"
+    if not names or not rules.is_file():
+        return set()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    with tempfile.TemporaryDirectory() as empty:
+        git(empty, "init", "-q", env=env)
+        (Path(empty) / ".gitignore").write_bytes(rules.read_bytes())
+        result = subprocess.run(
+            ["git", "-C", empty, "-c", "core.ignoreCase=true", "-c", "core.excludesFile=",
+             "check-ignore", "--no-index", "--stdin", "-z"],
+            input="\0".join(names).encode("utf-8", "surrogateescape"), capture_output=True, env=env,
+        )
+    if result.returncode not in (0, 1):  # 1 means that nothing is blocked.
+        raise RuntimeError(result.stderr.decode("utf-8", "replace"))
+    return set(result.stdout.decode("utf-8", "surrogateescape").split("\0")) - {""}
+
+
+def read_blob(root, spec):
+    """Return the contents of a file in a commit or the index, or None if it is not there."""
+    result = subprocess.run(["git", "-C", str(root), "cat-file", "blob", spec], capture_output=True)
+    return None if result.returncode else result.stdout
+
+
 def check_files(root):
-    problems = [f"{name}: {BLOCKED}" for name in git_names(root, "ls-files", "-z", "-c", "-i", "--exclude-standard")]
-    files = [
-        name for name in git_names(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
-        if (root / name).is_file()
-    ]
+    tracked = git_names(root, "ls-files", "-z", "-c")
+    names = sorted({*tracked, *git_names(root, "ls-files", "-z", "-o", "--exclude-standard")})
+    problems = [f"{name}: {BLOCKED}" for name in sorted(blocked(root, names))]
+    files = [name for name in names if (root / name).is_file()]
     problems += check_run_folders(files)
     for name in files:
         text, found = check_contents(name, (root / name).read_bytes())
@@ -367,32 +431,50 @@ def check_files(root):
             problems += check_markdown(root, name, text)
         if text is not None and name.startswith("results/") and name.endswith("/measurements.csv"):
             problems += check_measurements(name, text)
+    # Git commits the staged version, which can differ from the file on disk.
+    for name in git_names(root, "diff", "--name-only", "-z"):
+        data = read_blob(root, f":{name}")
+        if data is not None:
+            problems += [f"staged version of {p}" for p in check_contents(name, data)[1]]
     return files, problems
+
+
+def check_people(details):
+    """Check the names and email addresses that Git publishes with a commit."""
+    problems = check_private("author", details)
+    if not problems and any(LOCAL_EMAIL.search(line.strip()) for line in details.splitlines()):
+        problems = ["author: the email address contains a computer name."]
+    return [
+        f"{p} Set a public or noreply address with 'git config user.email', then redo the commit."
+        for p in problems
+    ]
 
 
 def check_history(root, since):
     """Look for private data in every commit after `since`: deleting it later does not unpublish it."""
     commits = git(root, "rev-list", "--reverse", f"{since}..HEAD", "--").decode().split()
+    changed = {
+        # -c lists only what a merge itself changed, not everything it brought in.
+        commit: git_names(root, "diff-tree", "-r", "-c", "-z", "--root", "--no-commit-id", "--name-only", commit)
+        for commit in commits
+    }
+    seen = sorted({name for names in changed.values() for name in names})
+    ignored = blocked(root, seen)
     problems = []
-    for commit in commits:
+    for commit, names in changed.items():
         where = f"commit {commit[:9]}: "
         message = git(root, "log", "-1", "--format=%B", commit).decode("utf-8", "replace")
+        people = git(root, "log", "-1", "--no-mailmap", "--format=%an%n%ae%n%cn%n%ce", commit)
         problems += [where + p for p in check_private("message", message)]
-        # -c lists only what a merge itself changed, not everything it brought in.
-        names = git_names(root, "diff-tree", "-r", "-c", "-z", "--root", "--no-commit-id", "--name-only", commit)
+        problems += [where + p for p in check_people(people.decode("utf-8", "replace"))]
         for name in names:
-            blob = subprocess.run(
-                ["git", "-C", str(root), "cat-file", "blob", f"{commit}:{name}"], capture_output=True
-            )
-            if blob.returncode:
+            data = read_blob(root, f"{commit}:{name}")
+            if data is None:
                 continue  # Deleted in this commit.
-            ignored = subprocess.run(
-                ["git", "-C", str(root), "check-ignore", "-q", "--no-index", "--", name]
-            ).returncode == 0
-            if ignored:
+            if name in ignored:
                 problems.append(f"{where}{name}: {BLOCKED}")
-            problems += [where + p for p in check_contents(name, blob.stdout)[1]]
-    return commits, problems
+            problems += [where + p for p in check_contents(name, data)[1]]
+    return commits, seen, problems
 
 
 def main():
@@ -406,12 +488,13 @@ def main():
     summary = f"Checked {len(files)} files"
     if since:
         try:
-            commits, found = check_history(root, since)
+            commits, seen, found = check_history(root, since)
         except subprocess.CalledProcessError as error:
             print(error.stderr.decode("utf-8", "replace").strip())
             print(f"Could not read the commits since '{since}'. Run 'git fetch origin' and try again.")
             return 2
         problems += found
+        files = sorted({*files, *seen})
         summary += f" and {len(commits)} commit(s)"
         if found:
             problems.append(
@@ -420,6 +503,9 @@ def main():
             )
     for problem in problems:
         print(redact(problem))
+    images = [name for name in files if Path(name).suffix.lower() in IMAGES]
+    if images:
+        print(redact(f"Not checked, so look at these images yourself: {', '.join(images)}"))
     print(f"{summary}: {'problems found' if problems else 'no problems'}.")
     return 1 if problems else 0
 

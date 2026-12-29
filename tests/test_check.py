@@ -5,6 +5,8 @@ Every address here is made up.
 
 import contextlib
 import io
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -55,6 +57,10 @@ class Markdown(unittest.TestCase):
 
     def test_unpinned_source(self):
         self.assert_one("[x][s]\n\n[s]: https://github.com/o/r/blob/main/f\n", "can change")
+        self.assert_one("[x][s]\n\n[s]: https://github.com/o/r/tree/main#usage\n", "can change")
+        for end in ("", "/f", "#usage", "?tab=readme#usage"):
+            with self.subTest(end=end):
+                self.assertEqual(self.run_on(f"[x][s]\n\n[s]: https://github.com/o/r/tree/{SHA}{end}\n"), [])
 
     def test_local_links(self):
         self.assert_one("[x](gone.md#part)\n", "does not exist")
@@ -73,7 +79,7 @@ class Markdown(unittest.TestCase):
                 self.assertEqual(self.run_on(text), [])
 
     def test_text_after_code_is_checked(self):
-        for code in ("```inline``` text", "````\n```\n````", "~~~\n```\n~~~", "```py\n```"):
+        for code in ("```inline``` text", "````\n```\n````", "~~~\n```\n~~~", "```py\n```", "1. ```sh\n   a\n   ```", "- ~~~\n  a\n  ~~~", "> ```\n> a\n> ```"):
             with self.subTest(code=code):
                 self.assert_one(f"{code}\n[x][nope]\n", "no definition")
 
@@ -124,7 +130,9 @@ class Private(unittest.TestCase):
                       "fd7a:115c:a1e0::1", "fe80::1%wlan0", "fd12:3456:789a::/48",
                       "aa:bb:cc:dd:ee:ff", "AA-BB-CC-DD-EE-FF", "my-phone.tail1234.ts.net"):
             for text in (value, f"sent to {value}.", f"peer:{value}", f"MAC:{value}", f"node:{value}",
-                         f"{value}: timed out", f"[{value}]:443", f"wlan_{value}"):
+                         f"{value}: timed out", f"[{value}]:443", f"wlan_{value}", f"addr.{value}",
+                         f"...{value}", f"recv {value}", f"Added:{value}", f"12:30:45:{value}",
+                         f"notes.md:12:{value}", f"dead:{value}"):
                 with self.subTest(text=text):
                     self.assertGreaterEqual(self.count(text, "notes.md"), 1)
 
@@ -132,6 +140,11 @@ class Private(unittest.TestCase):
         self.assertEqual(self.count("IP 192.168.1.20.53124 > 100.101.102.103.443: Flags"), 2)
         self.assertEqual(self.count("IP6 fe80::1.5353 > ff02::fb.5353: 0"), 1)
         self.assertEqual(self.count("ff02::1:ff12:3456"), 1)
+
+    def test_joined_to_other_numbers(self):
+        for text in ("recv192.168.1.20", "1.192.168.1.20", "fe80::1:51820", "2a02:8010::1:51820"):
+            with self.subTest(text=text):
+                self.assertEqual(self.count(text), 1)
 
     def test_public_only_in_results(self):
         for value in ("8.8.8.8:443", "2a02:8010:1234:5600::/64", "203.0.114.8/29", "2a02:8010::1"):
@@ -148,7 +161,8 @@ class Private(unittest.TestCase):
                 self.assertEqual(self.count(value), 0)
 
     def test_file_names(self):
-        self.assertEqual(self.count("", "results/r/192.168.1.20-my-phone.tail1.ts.net.md"), 2)
+        self.assertEqual(self.count("", "results/r/192.168.1.20-my-phone.tail1.ts.net.md"), 1)
+        self.assertEqual(self.count("", "results/r/screenshot.192.168.1.20.md"), 1)
 
     def test_output_hides_values(self):
         for value in ("192.168.1.20", "8.8.8.8", "fd7a:115c:a1e0::1", "aa:bb:cc:dd:ee:ff", "a.tail1.ts.net"):
@@ -161,30 +175,35 @@ class Repo(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
+        # Git sets GIT_DIR and others for hooks. They would point these tests at the real repo.
+        clean = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env = mock.patch.dict(os.environ, clean, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
         self.root = Path(folder.name)
         self.git("init", "-q")
         self.write(".gitignore", "*.pcap\n")
         self.base = self.commit("base")
 
-    def git(self, *args):
-        return check.git(self.root, "-c", "user.name=t", "-c", "user.email=t@example.com",
-                         "-c", "commit.gpgsign=false", *args).decode().strip()
+    def git(self, *args, email="t@example.com"):
+        return check.git(self.root, "-c", "user.name=t", "-c", f"user.email={email}",
+                         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args).decode().strip()
 
     def write(self, name, content):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content if isinstance(content, bytes) else content.encode())
 
-    def commit(self, message):
+    def commit(self, message, **kwargs):
         self.git("add", "-f", "-A")
-        self.git("commit", "-q", "-m", message)
+        self.git("commit", "-q", "-m", message, **kwargs)
         return self.git("rev-parse", "HEAD")
 
     def files(self):
         return "\n".join(check.check_files(self.root)[1])
 
     def history(self):
-        return "\n".join(check.check_history(self.root, self.base)[1])
+        return "\n".join(check.check_history(self.root, self.base)[2])
 
     def test_folders(self):
         good = [f"results/2027-01-05-copyq-linux-laptop-a/{f}" for f in check.RUN_FILES]
@@ -208,6 +227,46 @@ class Repo(unittest.TestCase):
         self.assertEqual(self.files(), "")
         self.assertIn("notes.md:1: possible IPv4", self.history())
         self.assertIn("message:1: possible IPv4", self.history())
+
+    def test_blocked_names_in_any_case(self):
+        shutil.copy(Path(check.__file__).parent.parent / ".gitignore", self.root)
+        names = ["APP.LOG", "app.log.1", "logs/x.log.gz", "trace.pcap1", "clip.db-wal", ".env.local"]
+        for name in names:
+            self.write(name, "x")
+        self.commit("add")
+        for text in (self.files(), self.history()):
+            for name in names:
+                self.assertIn(f"{name}: .gitignore blocks", text)
+
+    def test_blocked_file_in_a_folder_that_became_a_link(self):
+        self.write("d/x.pcap", "x")
+        self.commit("add")
+        shutil.rmtree(self.root / "d")
+        try:
+            os.symlink(self.root / "elsewhere", self.root / "d")
+        except OSError:
+            self.skipTest("needs permission to create links")
+        self.commit("replace")
+        self.assertIn("d/x.pcap: .gitignore blocks", self.history())
+
+    def test_computer_name_in_author_email(self):
+        for number, email in enumerate(("u@laptop", "u@laptop.local", "u@laptop.(none)", "u@laptop.tail1.ts.net")):
+            with self.subTest(email=email):
+                self.write("n.md", str(number))
+                base = self.git("rev-parse", "HEAD")
+                self.commit("add", email=email)
+                problems = check.check_history(self.root, base)[2]
+                self.assertTrue(problems)
+                self.assertIn("git config user.email", problems[0])
+
+    def test_staged_version(self):
+        self.write("n.md", "192.168.1.9\n")
+        self.git("add", "n.md")
+        self.write("n.md", "<phone>\n")
+        self.assertIn("staged version of n.md:1: possible IPv4", self.files())
+
+    def test_git_hook_variables_do_not_reach_the_tests(self):
+        self.assertFalse([key for key in os.environ if key.startswith("GIT_")])
 
     def test_clean_history(self):
         self.write("notes.md", "fine\n")
@@ -241,6 +300,7 @@ class Repo(unittest.TestCase):
     def test_main_hides_values_and_fails(self):
         self.write("scripts/check.py", "")
         self.write("192.168.1.20.md", "10.0.0.5\n")
+        self.write("logo.png", b"\xff\xfe\x00")
         out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
         with mock.patch.object(check, "__file__", str(self.root / "scripts/check.py")), \
                 mock.patch.object(sys, "argv", ["check.py", "--since", self.base]), \
@@ -249,6 +309,7 @@ class Repo(unittest.TestCase):
         out.seek(0)
         text = out.read()
         self.assertIn("<hidden>.md:1: possible IPv4", text)
+        self.assertIn("look at these images yourself: logo.png", text)
         self.assertNotIn("192.168", text)
         self.assertNotIn("10.0.0.5", text)
 
