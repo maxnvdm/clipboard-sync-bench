@@ -1,15 +1,21 @@
 # Raw data that can hold tokens, addresses or device names
-*.pcap
-*.pcapng
+*.pcap*
 *.cap
 *.har
 *.log
+*.log.*
 *.db
 *.sqlite
 *.sqlite3
+*.db-*
+*.sqlite*-*
 *.keylog
 *.pem
 *.key
 .env
+.env.*
 /raw/
 /private/
+
+# Python
+__pycache__/
