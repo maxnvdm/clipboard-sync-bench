@@ -1,0 +1,15 @@
+# Raw data that can hold tokens, addresses or device names
+*.pcap
+*.pcapng
+*.cap
+*.har
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.keylog
+*.pem
+*.key
+.env
+/raw/
+/private/
